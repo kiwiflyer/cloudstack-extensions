@@ -1,0 +1,1082 @@
+#!/bin/bash
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+# ---------------------------------------------------------------------------
+# Integration test for ovn.sh against a REAL OVN northbound database.
+#
+# It drives the script through a full isolated-network and VPC lifecycle, then
+# asserts on the resulting NB objects and on ovn-northd's log -- the NB DB will
+# happily store a configuration that northd cannot turn into logical flows, so
+# checking northd is the part that actually proves anything.
+#
+# Nothing here needs CloudStack, a hypervisor or a VM; it tests the control
+# plane only. See the README for what that does and does not cover.
+#
+# Usage, in a container or VM with ovn-central installed and running:
+#
+#     /usr/share/ovn/scripts/ovn-ctl start_northd
+#     ./test-with-ovn.sh
+#
+# Environment:
+#     OVN_SCRIPT       path to ovn.sh           (default: alongside this script)
+#     OVN_NB_DB        northbound db target     (default: the local unix socket)
+#     OVN_NORTHD_LOG   ovn-northd logfile       (default: /var/log/ovn/ovn-northd.log)
+# ---------------------------------------------------------------------------
+# Drive ovn.sh against a real OVN northbound database.
+# Every step asserts: exactly one JSON object on stdout, status=success,
+# and the expected objects present in the NB DB.
+SCRIPT="${OVN_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/ovn.sh}"
+DB="${OVN_NB_DB:-unix:/var/run/ovn/ovnnb_db.sock}"
+NORTHD_LOG="${OVN_NORTHD_LOG:-/var/log/ovn/ovn-northd.log}"
+NB="ovn-nbctl --db=$DB"
+
+# ovn-northd appends to one logfile for the life of the daemon, so a warning from
+# an earlier run of this script is still sitting in it. Remember how long the log
+# is now and only ever look at what this run adds.
+NORTHD_BASELINE="$(wc -l < "${NORTHD_LOG}" 2>/dev/null || echo 0)"
+PASS=0; FAIL=0; STEP=0
+
+PHYS='"ovn_nb_db":"unix:/var/run/ovn/ovnnb_db.sock","ovn_public_physnet":"physnet1","ovn_gateway_chassis":"chassis-a,chassis-b","ovn_dns_servers":"8.8.8.8,8.8.4.4","ovn_mtu":"1442"'
+
+ok()   { PASS=$((PASS+1)); printf '      \033[32mok\033[0m   %s\n' "$1"; }
+bad()  { FAIL=$((FAIL+1)); printf '      \033[31mFAIL\033[0m %s\n' "$1"; }
+
+# run <label> <command> <payload-object> [extra-phys]
+run() {
+    STEP=$((STEP+1))
+    local label="$1" cmd="$2" payload="$3" extraphys="$4"
+    local phys="$PHYS"
+    [ -n "$extraphys" ] && phys="$PHYS,$extraphys"
+    printf '{"physical-network-extension-details":{%s},"network-extension-details":{},"payload":%s}' \
+        "$phys" "$payload" > /tmp/payload.json
+    if ! jq -e . /tmp/payload.json >/dev/null; then bad "$label: harness built invalid JSON"; return 1; fi
+    printf '\n[%02d] %s\n' "$STEP" "$label"
+    local out rc lines status
+    out="$($SCRIPT "$cmd" /tmp/payload.json 30 2>&1)"; rc=$?
+    lines="$(printf '%s\n' "$out" | grep -c .)"
+    status="$(printf '%s' "$out" | jq -r '.status // "NOT-JSON"' 2>/dev/null)"
+    [ -z "$status" ] && status=NOT-JSON
+    printf '      -> %s\n' "$out"
+    if [ "$lines" != "1" ]; then bad "$label: expected 1 line of output, got $lines"; return 1; fi
+    if [ "$status" != "success" ]; then bad "$label: status=$status rc=$rc"; return 1; fi
+    ok "$label"
+    return 0
+}
+
+# expect <description> <nbctl-args...>  : passes if the command succeeds and prints something
+expect() {
+    local desc="$1"; shift
+    local out
+    out="$($NB "$@" 2>&1)"
+    if [ $? -eq 0 ] && [ -n "$out" ]; then ok "NB: $desc"; else bad "NB: $desc  (got: ${out:-<empty>})"; fi
+}
+# OVN object names share prefixes: cs-rtr-100 is a prefix of cs-rtr-1000, and
+# cs-ext-101 of cs-ext-101-vni100008. Matching a name as a bare substring lets a
+# row left over from an earlier test satisfy an assertion -- or hide a real
+# failure -- so a pattern that is a plain name is matched as a whole name. The
+# boundary counts '-' as part of a name, which \b does not, or the two examples
+# above would still collide. A pattern holding ERE metacharacters is used as
+# written: many of them deliberately span fields.
+nb_pattern() {
+    # The class must not open with '[.', which starts a collating symbol and
+    # makes grep error out -- which would send every pattern down the other
+    # branch and anchor regexes that must not be anchored.
+    if printf '%s' "$1" | grep -q '[]*+?{}()|^$.\[]'; then printf '%s' "$1"
+    else printf '(^|[^A-Za-z0-9_-])%s([^A-Za-z0-9_-]|$)' "$1"; fi
+}
+
+# expect_match <description> <pattern> <nbctl-args...>
+expect_match() {
+    local desc="$1" pat="$2"; shift 2
+    local out rx
+    rx="$(nb_pattern "$pat")"
+    out="$($NB "$@" 2>&1)"
+    if printf '%s' "$out" | grep -qE "$rx"; then ok "NB: $desc"
+    else bad "NB: $desc  (pattern '$pat' not in: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200))"; fi
+}
+# northd_clean <description> <pattern>: ovn-northd must not have complained.
+# This is the real end-to-end check -- the NB DB will happily store a config
+# that northd cannot translate into logical flows.
+northd_clean() {
+    local desc="$1" pat="$2" since
+    since="$(tail -n "+$((NORTHD_BASELINE + 1))" "${NORTHD_LOG}" 2>/dev/null || true)"
+    if printf '%s' "$since" | grep -qiE "$pat"; then
+        bad "northd: $desc  ($(printf '%s' "$since" | grep -iE "$pat" | tail -1))"
+    else ok "northd: $desc"; fi
+}
+
+expect_absent() {
+    local desc="$1" pat="$2"; shift 2
+    local out rx
+    rx="$(nb_pattern "$pat")"
+    out="$($NB "$@" 2>&1)"
+    if printf '%s' "$out" | grep -qE "$rx"; then bad "NB: $desc  (unexpectedly found '$pat')"
+    else ok "NB: $desc"; fi
+}
+
+# ---------------------------------------------------------------------------
+# --evpn: native OVN EVPN (26.09 and later)
+#
+# Needs a real 26.09 northbound database. The options this exercises did not all
+# exist before 26.09, and one of them -- dynamic-routing-arp-prefer-local -- was
+# removed in it, so running this against an older OVN proves nothing.
+#
+# Nothing here reaches a fabric: there is no BGP peer and no reconciler, so what
+# is asserted is the northbound state CloudStack is responsible for, plus
+# ovn-northd's acceptance of it. northd is the real judge -- it logs a warning
+# for an EVPN switch missing an interface name, which is how the omission of
+# advertise-ifname on the L3 switch was found.
+# ---------------------------------------------------------------------------
+
+EVPN_PHYS="$PHYS,\"ovn_evpn_mode\":\"native\""
+
+evpn_run() {   # evpn_run <label> <command> <payload> [phys-override]
+    STEP=$((STEP+1))
+    local label="$1" cmd="$2" payload="$3" phys="${4:-$EVPN_PHYS}"
+    printf '{"physical-network-extension-details":{%s},"network-extension-details":{},"payload":%s}' \
+        "$phys" "$payload" > /tmp/evpn.json
+    printf '\n[%02d] %s\n' "$STEP" "$label"
+    local out lines status
+    out="$($SCRIPT "$cmd" /tmp/evpn.json 30 2>&1)"
+    lines="$(printf '%s\n' "$out" | grep -c .)"
+    status="$(printf '%s' "$out" | jq -r '.status // "NOT-JSON"' 2>/dev/null)"
+    printf '      -> %s\n' "$out"
+    [ "$lines" = "1" ] || { bad "$label: expected 1 line, got $lines"; return 1; }
+    [ "$status" = "success" ] || { bad "$label: status=$status"; return 1; }
+    ok "$label"
+}
+
+# evpn_reject <label> <command> <payload> [phys] -- a guard that must refuse
+evpn_reject() {
+    STEP=$((STEP+1))
+    local label="$1" cmd="$2" payload="$3" phys="${4:-$EVPN_PHYS}"
+    printf '{"physical-network-extension-details":{%s},"network-extension-details":{},"payload":%s}' \
+        "$phys" "$payload" > /tmp/evpn.json
+    printf '\n[%02d] %s\n' "$STEP" "$label"
+    local out status
+    out="$($SCRIPT "$cmd" /tmp/evpn.json 20 2>&1)"
+    status="$(printf '%s' "$out" | jq -r '.status // "NOT-JSON"' 2>/dev/null)"
+    printf '      -> %s\n' "$out"
+    [ "$status" = "failure" ] && ok "$label" || bad "$label: expected a clean failure, got status=$status"
+}
+
+
+# custom-action arrives shaped differently from every other command. The
+# framework's buildCustomActionPayload puts the Network or Vpc fields at the
+# TOP LEVEL and the operator's arguments in a sibling action-params object,
+# with no "payload" wrapper at all. These helpers reproduce that envelope
+# exactly, so the unwrapping is tested against the shape CloudStack really
+# sends rather than a convenient one.
+ca_json() {    # ca_json <top-level-fields> <action> <params> [netd] [phys]
+    local fields="$1" action="$2" params="$3" netd="${4:-}" phys="${5:-$EVPN_PHYS}"
+    [ -n "$netd" ] || netd='{}'
+    printf '{%s,"action":"%s","action-params":%s,"physical-network-extension-details":{%s},"network-extension-details":%s}' \
+        "$fields" "$action" "$params" "$phys" "$netd" > /tmp/ca.json
+}
+
+ca_run() {     # ca_run <label> <fields> <action> <params> [netd] [phys]
+    STEP=$((STEP+1))
+    local label="$1"; shift
+    ca_json "$@"
+    printf '\n[%02d] %s\n' "$STEP" "$label"
+    local out lines status
+    out="$($SCRIPT custom-action /tmp/ca.json 30 2>&1)"
+    lines="$(printf '%s\n' "$out" | grep -c .)"
+    status="$(printf '%s' "$out" | jq -r '.status // "NOT-JSON"' 2>/dev/null)"
+    printf '      -> %s\n' "$out"
+    [ "$lines" = "1" ] || { bad "$label: expected 1 line, got $lines"; return 1; }
+    [ "$status" = "success" ] || { bad "$label: status=$status"; return 1; }
+    ok "$label"
+}
+
+ca_reject() {  # same arguments; the call must refuse cleanly
+    STEP=$((STEP+1))
+    local label="$1"; shift
+    ca_json "$@"
+    printf '\n[%02d] %s\n' "$STEP" "$label"
+    local out status
+    out="$($SCRIPT custom-action /tmp/ca.json 20 2>&1)"
+    status="$(printf '%s' "$out" | jq -r '.status // "NOT-JSON"' 2>/dev/null)"
+    printf '      -> %s\n' "$out"
+    [ "$status" = "failure" ] && ok "$label" || bad "$label: expected a clean failure, got status=$status"
+}
+
+if [ "${1:-}" = "--evpn" ]; then
+    echo "=========================================================="
+    echo " NATIVE OVN EVPN"
+    echo "=========================================================="
+    OVNVER="$(ovn-nbctl --version 2>/dev/null | head -1 | awk '{print $NF}')"
+    OVNMAJ="${OVNVER%%.*}"; OVNMIN="${OVNVER#*.}"; OVNMIN="${OVNMIN%%.*}"
+    echo "  ovn-nbctl ${OVNVER}"
+    if ! { [ "${OVNMAJ:-0}" -gt 26 ] 2>/dev/null || { [ "${OVNMAJ:-0}" -eq 26 ] && [ "${OVNMIN:-0}" -ge 9 ]; } 2>/dev/null; }; then
+        echo "  native EVPN needs OVN 26.09 or later; nothing to test here."
+        exit 0
+    fi
+
+    L2VNI=100100
+    L3VNI=200007
+    L3VNI2=200077
+
+    evpn_run "implement-vpc (host for the EVPN work)" implement-vpc \
+      "{\"vpc_id\":\"7\",\"vpc_cidr\":\"10.2.0.0/16\",\"public_ip\":\"192.0.2.10\",\"source_nat\":\"true\",\"public_vlan\":\"101\",\"public_gateway\":\"192.0.2.1\",\"public_cidr\":\"192.0.2.0/24\"}"
+    evpn_run "implement-network tier 100" implement-network \
+      "{\"network_id\":\"100\",\"vpc_id\":\"7\",\"cidr\":\"10.2.1.0/24\",\"gateway\":\"10.2.1.1\",\"zone_id\":\"1\"}"
+
+    evpn_run "config-evpn-network (L2 VNI)" config-evpn-network \
+      "{\"network_id\":\"100\",\"vpc_id\":\"7\",\"evpn_vni\":\"$L2VNI\"}"
+    expect_match "L2 VNI on the tier switch"      "dynamic-routing-vni=\"?$L2VNI" --bare --columns=other_config list Logical_Switch cs-net-100
+    expect_match "redistribute defaults to fdb,ip" "fdb,ip"                        --bare --columns=other_config list Logical_Switch cs-net-100
+    expect_match "bridge ifname set"               "cse-br-$L2VNI"                 --bare --columns=other_config list Logical_Switch cs-net-100
+    expect_match "vxlan ifname set"                "vxlan-evpn"                    --bare --columns=other_config list Logical_Switch cs-net-100
+    expect_match "advertise ifname set"            "cse-ad-$L2VNI"                 --bare --columns=other_config list Logical_Switch cs-net-100
+
+    evpn_run "set-evpn-advertise host" set-evpn-advertise \
+      "{\"network_id\":\"100\",\"vpc_id\":\"7\",\"evpn_advertise\":\"host\"}"
+    expect_match "tier advertises connected-as-host" "connected-as-host" --bare --columns=options list Logical_Router_Port cs-lrp-100
+    evpn_run "set-evpn-advertise prefix" set-evpn-advertise \
+      "{\"network_id\":\"100\",\"vpc_id\":\"7\",\"evpn_advertise\":\"prefix\"}"
+    expect_match "tier advertises connected" "connected" --bare --columns=options list Logical_Router_Port cs-lrp-100
+    evpn_run "set-evpn-advertise none" set-evpn-advertise \
+      "{\"network_id\":\"100\",\"vpc_id\":\"7\",\"evpn_advertise\":\"none\"}"
+    expect_absent "tier out of the VRF again" "dynamic-routing-redistribute" --bare --columns=options list Logical_Router_Port cs-lrp-100
+
+    evpn_run "config-evpn-vpc (L3 VNI, VRF, Type-5 anchor)" config-evpn-vpc \
+      "{\"vpc_id\":\"7\",\"evpn_l3_vni\":\"$L3VNI\"}"
+    expect_match "router dynamic routing on"   "dynamic-routing=\"?true"        --bare --columns=options list Logical_Router cs-vpc-rtr-7
+    expect_match "vrf id equals the L3 VNI"    "dynamic-routing-vrf-id=\"?$L3VNI" --bare --columns=options list Logical_Router cs-vpc-rtr-7
+    expect_match "vrf name is csvrf-<vni>"     "csvrf-$L3VNI"                    --bare --columns=options list Logical_Router cs-vpc-rtr-7
+    expect_match "router redistributes static+nat" "static,nat"                  --bare --columns=options list Logical_Router cs-vpc-rtr-7
+    expect_match "EVPN switch created"         "cs-evpn-$L3VNI"                  --bare --columns=name find Logical_Switch "name=cs-evpn-$L3VNI"
+    expect_match "EVPN switch advertise ifname" "cse-ad-$L3VNI"                  --bare --columns=other_config list Logical_Switch "cs-evpn-$L3VNI"
+    expect_match "router port owns the VRF"    "dynamic-routing-maintain-vrf"    --bare --columns=options list Logical_Router_Port "cs-lrp-evpn-$L3VNI"
+    expect_match "anchor LSP is a router port" "router"                          lsp-get-type "cs-lsp-evpn-$L3VNI"
+    expect_match "EVPN egress follows the gateway chassis" "cs-lrp-evpn-${L3VNI}-chassis-a" lrp-get-gateway-chassis "cs-lrp-evpn-$L3VNI"
+
+    # The design says northd republishes all of this into the southbound
+    # Datapath_Binding, which is what lets the reconciler work without any
+    # CloudStack-specific tags. Worth asserting rather than trusting.
+    $NB --wait=sb sync >/dev/null 2>&1
+    STEP=$((STEP+1)); printf '\n[%02d] %s\n' "$STEP" "southbound carries the EVPN state (no extra tags needed)"
+    SBOUT="$(ovn-sbctl --db="${OVN_SB_DB:-unix:/var/run/ovn/ovnsb_db.sock}" --bare --columns=external_ids list Datapath_Binding 2>/dev/null)"
+    printf '%s' "$SBOUT" | grep -q "dynamic-routing-vni=$L2VNI" \
+        && ok "L2 VNI visible in southbound Datapath_Binding" \
+        || bad "L2 VNI missing from southbound Datapath_Binding"
+    printf '%s' "$SBOUT" | grep -q "dynamic-routing-vrf-id=$L3VNI" \
+        && ok "VRF id visible in southbound Datapath_Binding" \
+        || bad "VRF id missing from southbound Datapath_Binding"
+
+    northd_clean "northd accepted the EVPN configuration" "\\|ERR\\|"
+    northd_clean "no EVPN interface name is missing" "Missing dynamic-routing-.*-ifname"
+
+    evpn_run "config-evpn-vpc again with a new VNI" config-evpn-vpc \
+      "{\"vpc_id\":\"7\",\"evpn_l3_vni\":\"$L3VNI2\"}"
+    expect_match  "new EVPN switch present" "cs-evpn-$L3VNI2" --bare --columns=name find Logical_Switch "name=cs-evpn-$L3VNI2"
+    expect_absent "stale EVPN switch pruned" "cs-evpn-$L3VNI"  --bare --columns=name find Logical_Switch "name=cs-evpn-$L3VNI"
+    expect_absent "stale anchor port pruned" "cs-lrp-evpn-$L3VNI" --bare --columns=name find Logical_Router_Port "name=cs-lrp-evpn-$L3VNI"
+
+    echo
+    echo "----- VNI allocation -----"
+    # CloudStack persists whatever ensure-network-device prints and feeds it
+    # back as network-extension-details, so that blob is the allocation record
+    # and no core CloudStack table is needed. Allocation is derived from the
+    # range rather than searched, so concurrent networks cannot collide.
+    ALLOC_PHYS="$PHYS,\"ovn_evpn_mode\":\"native\",\"ovn_evpn_l2_vni_range\":\"100000-100999\",\"ovn_evpn_l3_vni_range\":\"200000-200999\""
+    alloc() {  # alloc <phys> <payload> -> prints the command's JSON
+        printf '{"physical-network-extension-details":{%s},"network-extension-details":{},"payload":%s}' \
+            "$1" "$2" > /tmp/alloc.json
+        $SCRIPT ensure-network-device /tmp/alloc.json 20
+    }
+    STEP=$((STEP+1)); printf '\n[%02d] %s\n' "$STEP" "ensure-network-device allocates and records VNIs"
+
+    OUT="$(alloc "$ALLOC_PHYS" '{"network_id":"42","current_details":"{}"}')"
+    printf '      -> %s\n' "$OUT"
+    [ "$(printf '%s' "$OUT" | jq -r '.evpn_l2_vni')" = "100042" ] \
+        && ok "L2 VNI derived from the range start plus the network id" \
+        || bad "expected L2 VNI 100042, got $(printf '%s' "$OUT" | jq -r '.evpn_l2_vni')"
+
+    # The VPC path sends vpc_id and no network_id. Requiring network_id made
+    # this fail for every extension-backed VPC, so the details blob was never
+    # written and an L3 VNI could never be recorded.
+    OUT="$(alloc "$ALLOC_PHYS" '{"vpc_id":"7","current_details":"{}"}')"
+    printf '      -> %s\n' "$OUT"
+    [ "$(printf '%s' "$OUT" | jq -r '.status')" = "success" ] \
+        && ok "the VPC path reaches ensure-network-device at all" \
+        || bad "the VPC path still fails: $OUT"
+    [ "$(printf '%s' "$OUT" | jq -r '.evpn_l3_vni')" = "200007" ] \
+        && ok "L3 VNI derived for the VPC" \
+        || bad "expected L3 VNI 200007, got $(printf '%s' "$OUT" | jq -r '.evpn_l3_vni')"
+
+    # A VNI already recorded outlives any later change to the range, or a
+    # network that is up would be renumbered under itself.
+    OUT="$(alloc "$PHYS,\"ovn_evpn_mode\":\"native\",\"ovn_evpn_l2_vni_range\":\"900000-901000\"" \
+           '{"network_id":"42","current_details":"{\"evpn_l2_vni\":\"100042\"}"}')"
+    [ "$(printf '%s' "$OUT" | jq -r '.evpn_l2_vni')" = "100042" ] \
+        && ok "a recorded VNI survives the range moving under it" \
+        || bad "a recorded VNI was renumbered: $OUT"
+
+    OUT="$(alloc "$PHYS,\"ovn_evpn_mode\":\"native\",\"ovn_evpn_l2_vni_range\":\"100000-100010\"" \
+           '{"network_id":"500","current_details":"{}"}')"
+    [ "$(printf '%s' "$OUT" | jq -r '.evpn_l2_vni // empty')" = "" ] \
+        && ok "an id past the end of the range yields no VNI" \
+        || bad "allocated outside the range: $OUT"
+    [ "$(printf '%s' "$OUT" | jq -r '.status')" = "success" ] \
+        && ok "and does not fail the operation" || bad "running out of range failed the call"
+
+    OUT="$(alloc "$PHYS,\"ovn_evpn_mode\":\"agent\",\"ovn_evpn_l2_vni_range\":\"100000-100999\"" \
+           '{"network_id":"42","current_details":"{}"}')"
+    [ "$(printf '%s' "$OUT" | jq -r '.evpn_l2_vni // empty')" = "" ] \
+        && ok "agent mode allocates nothing" || bad "agent mode allocated a VNI: $OUT"
+
+    echo
+    echo "----- distributed static NAT (what the nat token needs) -----"
+    # The nat redistribute token advertises DISTRIBUTED dnat_and_snat entries
+    # only. CloudStack static NAT is centralized by default and stays that way,
+    # because distributing it requires every chassis to reach the provider
+    # network -- so this is opt-in, and both paths are pinned here.
+    evpn_run "prepare a VM port to attach a floating IP to" prepare-nic \
+      "{\"network_id\":\"100\",\"vpc_id\":\"7\",\"nic_uuid\":\"nic-fip\",\"mac\":\"02:00:0a:02:01:63\",\"ip\":\"10.2.1.99\",\"cidr\":\"10.2.1.0/24\",\"gateway\":\"10.2.1.1\"}"
+
+    evpn_run "add-static-nat, flag off" add-static-nat \
+      "{\"network_id\":\"100\",\"vpc_id\":\"7\",\"public_ip\":\"192.0.2.31\",\"private_ip\":\"10.2.1.99\"}"
+    expect_absent "stays centralized by default" "02:05:" --bare --columns=external_mac find NAT "external_ip=\"192.0.2.31\""
+
+    evpn_run "add-static-nat, ovn_distributed_nat=true" add-static-nat \
+      "{\"network_id\":\"100\",\"vpc_id\":\"7\",\"public_ip\":\"192.0.2.31\",\"private_ip\":\"10.2.1.99\"}" \
+      "$EVPN_PHYS,\"ovn_distributed_nat\":\"true\""
+    # 192.0.2.31 -> c0:00:02:1f, so the MAC is unique per floating IP by
+    # construction and the same on every re-run.
+    expect_match "external MAC derived from the floating IP" "02:05:c0:00:02:1f" \
+        --bare --columns=external_mac find NAT "external_ip=\"192.0.2.31\""
+    expect_match "logical port set, which is what distributes it" "nic-fip" \
+        --bare --columns=logical_port find NAT "external_ip=\"192.0.2.31\""
+
+    evpn_run "add-static-nat for an address on no port" add-static-nat \
+      "{\"network_id\":\"100\",\"vpc_id\":\"7\",\"public_ip\":\"192.0.2.32\",\"private_ip\":\"10.2.1.250\"}" \
+      "$EVPN_PHYS,\"ovn_distributed_nat\":\"true\""
+    expect_absent "falls back to centralized rather than failing" "02:05:" \
+        --bare --columns=external_mac find NAT "external_ip=\"192.0.2.32\""
+
+    echo
+    echo "----- guards -----"
+    evpn_reject "VNI 0 refused"              config-evpn-network "{\"network_id\":\"100\",\"evpn_vni\":\"0\"}"
+    evpn_reject "VNI above 24 bits refused"  config-evpn-network "{\"network_id\":\"100\",\"evpn_vni\":\"16777216\"}"
+    evpn_reject "non-numeric VNI refused"    config-evpn-network "{\"network_id\":\"100\",\"evpn_vni\":\"abc\"}"
+    evpn_reject "unknown advertise refused"  set-evpn-advertise  "{\"network_id\":\"100\",\"evpn_advertise\":\"sometimes\"}"
+    evpn_reject "remove-evpn needs a target" remove-evpn         "{}"
+    evpn_reject "agent mode refuses native commands" config-evpn-network \
+      "{\"network_id\":\"100\",\"evpn_vni\":\"$L2VNI\"}" "$PHYS,\"ovn_evpn_mode\":\"agent\""
+
+    echo
+    echo "----- teardown -----"
+    evpn_run "remove-evpn (network)" remove-evpn "{\"network_id\":\"100\",\"vpc_id\":\"7\"}"
+    expect_absent "L2 VNI gone from the tier" "dynamic-routing-vni" --bare --columns=other_config list Logical_Switch cs-net-100
+    evpn_run "remove-evpn (vpc)" remove-evpn "{\"vpc_id\":\"7\"}"
+    expect_absent "router EVPN options gone" "dynamic-routing"  --bare --columns=options list Logical_Router cs-vpc-rtr-7
+    expect_absent "EVPN switch gone"         "cs-evpn-"         --bare --columns=name find Logical_Switch "external_ids:cs-evpn-vpc-id=\"7\""
+    expect_match  "the VPC router itself survives" "cs-vpc-rtr-7" lr-list
+
+
+    echo
+    echo "----- custom-action: the trigger for all of the above -----"
+    # Everything above this point was driven by invoking the script directly,
+    # which no CloudStack does. These four verbs are not in
+    # NetworkExtensionElement's command list, so the only way core CloudStack
+    # can reach them is runCustomAction -> custom-action, carrying the action
+    # name an operator registered with addCustomAction.
+    # These verbs configure a network that already exists -- CloudStack has
+    # called implement-network long before an operator runs a custom action --
+    # so they are pointed at the tier the suite built above, whose EVPN the
+    # teardown just removed. Re-applying it through custom-action is exactly
+    # the sequence a real operator would produce.
+    ca_run "config-evpn-network through custom-action" \
+        "\"network_id\":\"100\",\"vpc_id\":\"7\",\"vlan\":\"100\",\"zone_id\":\"1\"" \
+        "config-evpn-network" "{\"evpn_vni\":\"100200\"}"
+    expect_match "action-params supplied the L2 VNI" "dynamic-routing-vni=100200" \
+        --bare --columns=other_config list Logical_Switch cs-net-100
+
+    # The allocated VNI reaches the script in network-extension-details, the
+    # blob ensure-network-device printed and CloudStack persisted, so a custom
+    # action with no parameters at all still configures the right VNI.
+    ca_run "config-evpn-network with no params, VNI from the stored allocation" \
+        "\"network_id\":\"100\",\"vpc_id\":\"7\",\"vlan\":\"100\",\"zone_id\":\"1\"" \
+        "config-evpn-network" "{}" "{\"evpn_l2_vni\":\"100201\"}"
+    expect_match "stored allocation supplied the L2 VNI" "dynamic-routing-vni=100201" \
+        --bare --columns=other_config list Logical_Switch cs-net-100
+
+    # A Vpc resource is shaped by addVpcToPayload, which puts vpc_id at the top
+    # level and sends no network_id at all.
+    ca_run "config-evpn-vpc through custom-action (Vpc resource)" \
+        "\"vpc_id\":\"7\",\"zone_id\":\"1\",\"vpc_cidr\":\"10.7.0.0/16\"" \
+        "config-evpn-vpc" "{\"evpn_l3_vni\":\"200009\"}"
+    expect_match "VRF id written on the VPC router" "dynamic-routing-vrf-id=200009" \
+        --bare --columns=options list Logical_Router cs-vpc-rtr-7
+
+    ca_run "set-evpn-advertise through custom-action" \
+        "\"network_id\":\"100\",\"vpc_id\":\"7\",\"zone_id\":\"1\"" \
+        "set-evpn-advertise" "{\"evpn_advertise\":\"host\"}"
+    expect_match "advertise mode written on the tier's router port" "connected-as-host" \
+        --bare --columns=options list Logical_Router_Port cs-lrp-100
+    ca_run "remove-evpn through custom-action" \
+        "\"network_id\":\"100\",\"vpc_id\":\"7\",\"zone_id\":\"1\"" \
+        "remove-evpn" "{}"
+    expect_absent "custom-action removed the L2 VNI" "dynamic-routing-vni" \
+        --bare --columns=other_config list Logical_Switch cs-net-100
+
+    # custom-action is operator-driven over an API, so the allowlist is the
+    # thing that keeps a carelessly named action from reaching a destructive
+    # command. This is the assertion that matters most in this section.
+    ca_reject "custom-action cannot reach destroy-network" \
+        "\"network_id\":\"100\"" "destroy-network" "{}"
+    expect_match "the network it tried to destroy is still there" "cs-net-100" ls-list
+
+    ca_reject "an unknown action is refused" \
+        "\"network_id\":\"100\"" "no-such-action" "{}"
+
+    STEP=$((STEP+1))
+    printf '\n[%02d] %s\n' "$STEP" "custom-action with no action name at all"
+    printf '{"network_id":"100","action-params":{},"physical-network-extension-details":{%s},"network-extension-details":{}}' \
+        "$EVPN_PHYS" > /tmp/ca.json
+    CA_OUT="$($SCRIPT custom-action /tmp/ca.json 20 2>&1)"
+    printf '      -> %s\n' "$CA_OUT"
+    [ "$(printf '%s' "$CA_OUT" | jq -r '.status // "NOT-JSON"' 2>/dev/null)" = "failure" ] \
+        && ok "a missing action name is refused" \
+        || bad "a missing action name should fail cleanly"
+
+    # The native-mode guard sits inside each command, so it must still bite
+    # when the command is reached this way round.
+    ca_reject "the native guard still applies through custom-action" \
+        "\"network_id\":\"100\",\"zone_id\":\"1\"" "config-evpn-network" "{\"evpn_vni\":\"100201\"}" \
+        "" "$PHYS,\"ovn_evpn_mode\":\"agent\""
+
+    echo
+    echo "=========================================================="
+    printf ' EVPN RESULT: %d passed, %d failed\n' "$PASS" "$FAIL"
+    echo "=========================================================="
+    exit $([ "$FAIL" -eq 0 ] && echo 0 || echo 1)
+fi
+
+# ---------------------------------------------------------------------------
+# --payloads <dir>: replay payloads captured from NetworkExtensionElement.
+#
+# The unit tests on the CloudStack side assert what the Java element writes; the
+# suite below asserts what this script reads. Both can pass while the two have
+# drifted apart, because each is checked against a fixture written by the same
+# hand. This mode closes that gap: it takes the JSON the element actually
+# produced (framework/extensions/target/extension-payloads, written by
+# NetworkExtensionElementPayloadContractTest) and feeds it to this script
+# against a real OVN.
+#
+# Only the physical-network details are substituted -- those describe the
+# backend, not the contract. Everything under .payload is the element's own.
+# ---------------------------------------------------------------------------
+
+PHYS_JSON="{\"ovn_nb_db\":\"$DB\",\"ovn_public_physnet\":\"physnet1\",\"ovn_private_physnet\":\"physnet1\",\"ovn_gateway_chassis\":\"chassis-a\"}"
+
+# run_file <label> <command> <captured-json>
+run_file() {
+    STEP=$((STEP+1))
+    local label="$1" cmd="$2" file="$3"
+    if [ ! -r "$file" ]; then bad "$label: $file is not readable"; return 1; fi
+    jq --argjson phys "$PHYS_JSON" '.["physical-network-extension-details"] = $phys' \
+        "$file" > /tmp/replay.json
+    printf '\n[%02d] %s\n' "$STEP" "$label"
+    local out lines status
+    out="$($SCRIPT "$cmd" /tmp/replay.json 30 2>&1)"
+    lines="$(printf '%s\n' "$out" | grep -c .)"
+    status="$(printf '%s' "$out" | jq -r '.status // "NOT-JSON"' 2>/dev/null)"
+    [ -z "$status" ] && status=NOT-JSON
+    printf '      -> %s\n' "$out"
+    if [ "$lines" != "1" ]; then bad "$label: expected 1 line of output, got $lines"; return 1; fi
+    if [ "$status" != "success" ]; then bad "$label: status=$status"; return 1; fi
+    ok "$label"
+}
+
+# ---------------------------------------------------------------------------
+# --concurrency [N]: hammer the per-network singletons from N callers at once.
+#
+# CloudStack calls ensure_dhcp_options from both implement-network and
+# prepare-nic, so a network coming up while instances are already deploying has
+# several callers trying to create the same DHCP_Options row. The NB schema has
+# no index on that table, so OVSDB will happily store every one of them, and
+# ovn-nbctl cannot express "create only if absent" in a single transaction.
+#
+# Duplicates are not a cosmetic problem: instances bind to different rows, and a
+# later config-dhcp-subnet updates only one, so the rest keep handing out stale
+# DNS, MTU or lease settings with nothing logged. These assertions are the
+# regression guard for that.
+# ---------------------------------------------------------------------------
+
+# conc_check <label> <network_id> <n>
+conc_check() {
+    local label="$1" net="$2" n="$3"
+    local ls lr dhcp distinct unbound ports i v
+    ls="$($NB --bare --columns=_uuid find Logical_Switch "name=cs-net-${net}" | grep -c .)"
+    lr="$($NB --bare --columns=_uuid find Logical_Router "name=cs-rtr-${net}" | grep -c .)"
+    dhcp="$($NB --bare --columns=_uuid find DHCP_Options "external_ids:cs-network-id=\"${net}\"" | grep -c .)"
+    distinct=0; unbound=0; ports=0
+    for i in $(seq 1 "$n"); do
+        v="$($NB --bare --columns=dhcpv4_options list Logical_Switch_Port "nic-${net}-${i}" 2>/dev/null)"
+        if [ -n "$v" ]; then printf '%s\n' "$v" >> /tmp/conc-refs.$$; else unbound=$((unbound+1)); fi
+        $NB --bare --columns=name list Logical_Switch_Port "nic-${net}-${i}" >/dev/null 2>&1 && ports=$((ports+1))
+    done
+    if [ -s "/tmp/conc-refs.$$" ]; then distinct="$(sort -u "/tmp/conc-refs.$$" | grep -c .)"; else distinct=0; fi
+    rm -f "/tmp/conc-refs.$$"
+
+    [ "$ls" = "1" ]    && ok "$label: exactly one logical switch"       || bad "$label: $ls logical switches, expected 1"
+    [ "$lr" = "1" ]    && ok "$label: exactly one logical router"       || bad "$label: $lr logical routers, expected 1"
+    [ "$dhcp" = "1" ]  && ok "$label: exactly one DHCP_Options row"     || bad "$label: $dhcp DHCP_Options rows, expected 1"
+    [ "$distinct" = "1" ] && ok "$label: every port shares one DHCP_Options row" \
+                          || bad "$label: ports reference $distinct different DHCP_Options rows"
+    [ "$unbound" = "0" ] && ok "$label: no port left without DHCP options" \
+                         || bad "$label: $unbound ports have no DHCP options (weak reference cleared)"
+    [ "$ports" = "$n" ] && ok "$label: all $n ports present" || bad "$label: $ports of $n ports present"
+}
+
+# conc_run <network_id> <n> [tolerant]
+#
+# strict  : every call must succeed (the single-management-server case)
+# tolerant: a losing racer may fail, but it must fail CLEANLY -- one JSON
+#           object saying so. Silently reporting success over a half-applied
+#           change is the thing that must never happen.
+conc_run() {
+    local net="$1" n="$2" mode="${3:-strict}" i fails=0 dirty=0 lines
+    for i in $(seq 1 "$n"); do
+        cat > "/tmp/conc-${net}-${i}.json" <<EOF
+{"physical-network-extension-details":{$PHYS},
+ "network-extension-details":{},
+ "payload":{"network_id":"${net}","cidr":"10.90.0.0/24","gateway":"10.90.0.1","zone_id":"1",
+            "nic_uuid":"nic-${net}-${i}","mac":"02:00:0a:5a:00:$(printf '%02x' "$i")","ip":"10.90.0.$((i+10))"}}
+EOF
+    done
+    for i in $(seq 1 "$n"); do
+        $SCRIPT implement-network "/tmp/conc-${net}-${i}.json" 30 > "/tmp/conc-impl.${net}.${i}" 2>&1 &
+        $SCRIPT prepare-nic       "/tmp/conc-${net}-${i}.json" 30 > "/tmp/conc-nic.${net}.${i}" 2>&1 &
+    done
+    wait
+    for i in $(seq 1 "$n"); do
+        for f in "/tmp/conc-impl.${net}.${i}" "/tmp/conc-nic.${net}.${i}"; do
+            grep -q '"status":"success"' "$f" || fails=$((fails+1))
+            lines="$(grep -c . "$f")"
+            # exactly one JSON object, and it must carry a status either way
+            if [ "$lines" != "1" ] || ! jq -e '.status' "$f" >/dev/null 2>&1; then
+                dirty=$((dirty+1))
+            fi
+        done
+    done
+    rm -f "/tmp/conc-${net}-"*.json "/tmp/conc-impl.${net}."* "/tmp/conc-nic.${net}."*
+    if [ "$mode" = "strict" ]; then
+        [ "$fails" = "0" ] && ok "all $((n*2)) concurrent calls returned success" \
+                           || bad "$fails of $((n*2)) concurrent calls did not return success"
+    else
+        [ "$dirty" = "0" ] \
+            && ok "every one of $((n*2)) racing calls answered with a single clean status ($fails reported failure)" \
+            || bad "$dirty of $((n*2)) racing calls produced malformed or multi-line output"
+    fi
+}
+
+if [ "${1:-}" = "--concurrency" ]; then
+    N="${2:-8}"
+    echo "=========================================================="
+    echo " CONCURRENCY: $N callers per network"
+    echo "=========================================================="
+
+    STEP=$((STEP+1)); printf '\n[%02d] %s\n' "$STEP" "$N x (implement-network + prepare-nic), same network, locking enabled"
+    conc_run 900 "$N"
+    conc_check "locked" 900 "$N"
+
+    # net_lock_acquire gives up silently when it cannot create its lock
+    # directory, which is exactly the state of a second management server that
+    # cannot see this one's lock file. Only the dedupe protects that case, so
+    # test it on its own.
+    STEP=$((STEP+1)); printf '\n[%02d] %s\n' "$STEP" "same again with the lock unavailable (simulates a second management server)"
+    CS_OVN_LOCK_DIR=/proc/self/no-such-lock-dir conc_run 901 "$N" tolerant
+    # Without the lock, Logical_Switch and Logical_Router can still be
+    # duplicated: the NB schema has no index on their names, and ovn-nbctl
+    # cannot express a compare-and-swap, so nothing in this script can prevent
+    # it. What it CAN guarantee is that the DHCP_Options rows converge, that no
+    # instance is left without DHCP, and that a duplicated switch is reported
+    # rather than silently splitting the network.
+    # The logical switch is the thing this script cannot protect without a lock,
+    # so branch on it. If it survived intact, the DHCP invariants must hold. If
+    # it did not, the network is split and the only contract left is that the
+    # script said so rather than leaving an operator to find it.
+    ls901="$($NB --bare --columns=_uuid find Logical_Switch "name=cs-net-901" | grep -c .)"
+    if [ "$ls901" = "1" ]; then
+        ok "unlocked: the logical switch survived intact"
+        dhcp901="$($NB --bare --columns=_uuid find DHCP_Options "external_ids:cs-network-id=\"901\"" | grep -c .)"
+        [ "$dhcp901" = "1" ] && ok "unlocked: DHCP_Options converged to one row" \
+                             || bad "unlocked: $dhcp901 DHCP_Options rows, dedupe did not converge"
+        unb901=0
+        for i in $(seq 1 "$N"); do
+            [ -z "$($NB --bare --columns=dhcpv4_options list Logical_Switch_Port "nic-901-${i}" 2>/dev/null)" ] \
+                && unb901=$((unb901+1))
+        done
+        [ "$unb901" = "0" ] && ok "unlocked: no instance left without DHCP options" \
+                            || bad "unlocked: $unb901 instances have no DHCP options"
+    else
+        if grep -q "rows in Logical_Switch are named cs-net-901" \
+                "${CS_OVN_LOG_DIR:-/var/log/cloudstack/management/extensions}/ovn.log" 2>/dev/null; then
+            ok "unlocked: the switch duplicated ($ls901 rows) and the script reported it (known limitation, see README)"
+        else
+            bad "unlocked: $ls901 switches named cs-net-901 and nothing warned about it"
+        fi
+    fi
+
+    STEP=$((STEP+1)); printf '\n[%02d] %s\n' "$STEP" "$N distinct networks brought up at once"
+    for i in $(seq 1 "$N"); do
+        cat > "/tmp/conc-multi-$i.json" <<EOF
+{"physical-network-extension-details":{$PHYS},
+ "network-extension-details":{},
+ "payload":{"network_id":"95$i","cidr":"10.95.$i.0/24","gateway":"10.95.$i.1","zone_id":"1"}}
+EOF
+        $SCRIPT implement-network "/tmp/conc-multi-$i.json" 30 > "/tmp/conc-multi-out.$i" 2>&1 &
+    done
+    wait
+    multi_ok=0
+    for i in $(seq 1 "$N"); do
+        grep -q '"status":"success"' "/tmp/conc-multi-out.$i" && multi_ok=$((multi_ok+1))
+    done
+    [ "$multi_ok" = "$N" ] && ok "all $N distinct networks implemented" || bad "only $multi_ok of $N succeeded"
+    sw="$($NB --bare --columns=name find Logical_Switch | grep -c '^cs-net-95' || true)"
+    [ "$sw" = "$N" ] && ok "$N distinct logical switches created" || bad "$sw logical switches, expected $N"
+    rm -f /tmp/conc-multi-*.json /tmp/conc-multi-out.*
+
+
+    # DNS rows carry the same hazard as DHCP_Options: no index on the table, so
+    # OVSDB cannot refuse a duplicate, and Logical_Switch.dns_records is a WEAK
+    # reference, so collapsing one has to re-point the switch before it
+    # destroys. N instances registering at once is how two callers both create.
+    STEP=$((STEP+1)); printf '\n[%02d] %s\n' "$STEP" "$N instances registering DNS at once"
+    for i in $(seq 1 "$N"); do
+        cat > "/tmp/conc-dns-$i.json" <<EOF
+{"physical-network-extension-details":{$PHYS},
+ "network-extension-details":{},
+ "payload":{"network_id":"960","cidr":"10.96.0.0/24","domain":"cs.local","hostname":"host$i","ip":"10.96.0.$i","nic_uuid":"nic-960-$i"}}
+EOF
+        $SCRIPT add-dns-entry "/tmp/conc-dns-$i.json" 30 > "/tmp/conc-dns-out.$i" 2>&1 &
+    done
+    wait
+    dns_ok=0
+    for i in $(seq 1 "$N"); do
+        grep -q '"status":"success"' "/tmp/conc-dns-out.$i" && dns_ok=$((dns_ok+1))
+    done
+    [ "$dns_ok" = "$N" ] && ok "all $N DNS registrations succeeded" \
+                         || bad "only $dns_ok of $N DNS registrations succeeded"
+    dnsrows="$($NB --bare --columns=_uuid find DNS "external_ids:cs-network-id=\"960\"" | grep -c . || true)"
+    [ "$dnsrows" = "1" ] && ok "DNS record set converged to one row" \
+                         || bad "$dnsrows DNS rows for network 960, expected 1"
+    # The collapse carries records across before destroying the loser, so a
+    # registration that landed on a duplicate must not have been lost with it.
+    recs=0
+    for i in $(seq 1 "$N"); do
+        $NB --bare --columns=records list DNS | grep -q "host$i=10\.96\.0\.$i" && recs=$((recs+1))
+    done
+    [ "$recs" = "$N" ] && ok "all $N records survived the collapse" \
+                       || bad "only $recs of $N records present after the collapse"
+    rm -f /tmp/conc-dns-*.json /tmp/conc-dns-out.*
+
+    # Same again with the lock unavailable, which is the second-management-server
+    # case. Duplicates are expected here; what is being tested is that a later
+    # call collapses them onto one row, carries the records across rather than
+    # destroying them with the loser, and leaves the switch pointing at the
+    # survivor -- dns_records is weak, so a careless collapse empties it.
+    STEP=$((STEP+1)); printf '\n[%02d] %s\n' "$STEP" "$N registering DNS with the lock unavailable"
+    for i in $(seq 1 "$N"); do
+        cat > "/tmp/conc-dnsu-$i.json" <<EOF
+{"physical-network-extension-details":{$PHYS},
+ "network-extension-details":{},
+ "payload":{"network_id":"961","cidr":"10.96.1.0/24","domain":"cs.local","hostname":"uhost$i","ip":"10.96.1.$i","nic_uuid":"nic-961-$i"}}
+EOF
+        CS_OVN_LOCK_DIR=/proc/self/no-such-lock-dir \
+            $SCRIPT add-dns-entry "/tmp/conc-dnsu-$i.json" 30 > "/tmp/conc-dnsu-out.$i" 2>&1 &
+    done
+    wait
+    dup961="$($NB --bare --columns=_uuid find DNS "external_ids:cs-network-id=\"961\"" | grep -c . || true)"
+    printf '      (%s DNS row(s) after the unlocked burst)\n' "$dup961"
+
+    # One ordinary call is all the convergence this needs, and is what a real
+    # deployment gets from the next operation on the network.
+    cat > /tmp/conc-dnsu-fix.json <<EOF
+{"physical-network-extension-details":{$PHYS},
+ "network-extension-details":{},
+ "payload":{"network_id":"961","cidr":"10.96.1.0/24","domain":"cs.local"}}
+EOF
+    $SCRIPT config-dns-subnet /tmp/conc-dnsu-fix.json 30 >/dev/null 2>&1
+    # Same branch as the 901 block above, and for the same reason. Without the
+    # lock, add-dns-entry's own "ls-add --may-exist" can duplicate the logical
+    # switch, because the NB schema has no index on its name. Once two rows
+    # share a name ovn-nbctl cannot address the switch at all -- every later
+    # operation on it fails with "multiple rows match" -- so the network is
+    # split and no DNS invariant can be asserted. What is still owed then is
+    # that the script reported the failure rather than claiming success.
+    ls961="$($NB --bare --columns=_uuid find Logical_Switch "name=cs-net-961" | grep -c . || true)"
+    if [ "$ls961" = "1" ]; then
+        ok "unlocked: the logical switch survived intact"
+        conv961="$($NB --bare --columns=_uuid find DNS "external_ids:cs-network-id=\"961\"" | grep -c . || true)"
+        [ "$conv961" = "1" ] && ok "unlocked: DNS rows converged to one" \
+                             || bad "unlocked: $conv961 DNS rows for network 961 after a reconciling call"
+        urecs=0
+        for i in $(seq 1 "$N"); do
+            $NB --bare --columns=records list DNS | grep -q "uhost$i=10\.96\.1\.$i" && urecs=$((urecs+1))
+        done
+        [ "$urecs" = "$N" ] && ok "unlocked: all $N records carried across the collapse" \
+                            || bad "unlocked: only $urecs of $N records survived the collapse"
+        [ -n "$($NB --bare --columns=dns_records list Logical_Switch cs-net-961 2>/dev/null)" ] \
+            && ok "unlocked: the switch still references a record set" \
+            || bad "unlocked: the weak reference was emptied by the collapse"
+    else
+        dnsu_failed=0
+        for i in $(seq 1 "$N"); do
+            grep -q '"status":"failure"' "/tmp/conc-dnsu-out.$i" && dnsu_failed=$((dnsu_failed+1))
+        done
+        [ "$dnsu_failed" -gt 0 ] \
+            && ok "unlocked: the switch duplicated ($ls961 rows) and $dnsu_failed call(s) reported failure rather than claiming success (known limitation, see README)" \
+            || bad "unlocked: $ls961 switches named cs-net-961 and every call still reported success"
+    fi
+    rm -f /tmp/conc-dnsu-*.json /tmp/conc-dnsu-out.*
+
+    echo
+    echo "=========================================================="
+    printf ' CONCURRENCY RESULT: %d passed, %d failed\n' "$PASS" "$FAIL"
+    echo "=========================================================="
+    exit $([ "$FAIL" -eq 0 ] && echo 0 || echo 1)
+fi
+
+if [ "${1:-}" = "--payloads" ]; then
+    DIR="${2:?usage: $0 --payloads <dir>}"
+    echo "=========================================================="
+    echo " REPLAY OF CAPTURED NetworkExtensionElement PAYLOADS"
+    echo " from: $DIR"
+    echo "=========================================================="
+
+    CREATE="$DIR/create-private-gateway.json"
+    [ -r "$CREATE" ] || { echo "no create-private-gateway.json in $DIR"; exit 2; }
+
+    # The VPC id is whatever the Java fixtures used; build that VPC first so the
+    # captured gateway payloads have a router to attach to.
+    VPC_ID_FIXTURE="$(jq -r '.payload.vpc_id' "$CREATE")"
+    echo "  fixtures target vpc_id=$VPC_ID_FIXTURE"
+    LR="cs-vpc-rtr-$VPC_ID_FIXTURE"
+
+    run_file "implement-vpc (element payload)" implement-vpc "$DIR/implement-vpc.json"
+    # The element omits the public IP until one is allocated, so this also covers
+    # the branch where a VPC comes up with no external connectivity yet.
+    expect_match "VPC router created from the element payload" "$LR" lr-list
+
+    # A tier needs its logical switch before ACLs can be hung on it. The ids come
+    # out of the captured ACL payload so the two cannot disagree.
+    ACL="$DIR/apply-network-acl.json"
+    TIER_ID="$(jq -r '.payload.network_id' "$ACL")"
+    TIER_CIDR="$(jq -r '.payload.cidr' "$ACL")"
+    TIER_GW="$(jq -r '.payload.gateway' "$ACL")"
+    run "implement-network tier $TIER_ID (harness-built, to host the captured ACLs)" implement-network \
+      "{\"network_id\":\"$TIER_ID\",\"vpc_id\":\"$VPC_ID_FIXTURE\",\"cidr\":\"$TIER_CIDR\",\"gateway\":\"$TIER_GW\",\"zone_id\":\"1\"}"
+    expect_match "tier leg on the shared VPC router" "cs-lrp-$TIER_ID" lrp-list "$LR"
+
+    run_file "apply-network-acl (element payload)" apply-network-acl "$ACL"
+    expect_match "rule 10 from the element payload" "tcp\.dst == 80" acl-list "cs-net-$TIER_ID"
+    expect_match "lower rule number became higher OVN priority" "29990" acl-list "cs-net-$TIER_ID"
+    expect_match "rule 20 kept its source cidr through serialisation" "10\.2\.2\.0/24" acl-list "cs-net-$TIER_ID"
+
+    GW_IP="$(jq -r '.payload.gateway_ip_address' "$CREATE")"
+    GW_ID="$(jq -r '.payload.gateway_id' "$CREATE")"
+
+    run_file "create-private-gateway (element payload)" create-private-gateway "$CREATE"
+    expect_match "private gateway port carries the element's address" "${GW_IP//./\\.}" \
+        --bare --columns=networks list Logical_Router_Port "cs-pgw-lrp-$GW_ID"
+
+    run_file "apply-static-routes (element payload)" apply-static-routes "$DIR/apply-static-routes.json"
+    for c in $(jq -r '.payload.static_routes[].cidr' "$DIR/apply-static-routes.json"); do
+        expect_match "route $c installed from the element payload" "${c//./\\.}" lr-route-list "$LR"
+    done
+    $NB --wait=sb sync >/dev/null 2>&1
+    northd_clean "northd resolved the element's static routes" "No path for static route"
+
+    run_file "apply-private-gw-acl (element payload)" apply-private-gw-acl "$DIR/apply-private-gw-acl.json"
+    expect_match "ACL built from the element's rule set" "tcp" acl-list "cs-pgw-$GW_ID"
+
+    run_file "delete-private-gateway (element payload)" delete-private-gateway "$DIR/delete-private-gateway.json"
+    expect_absent "private gateway port removed" "${GW_IP//./\\.}" lrp-list "$LR"
+
+    run "destroy-network tier $TIER_ID (cleanup)" destroy-network \
+      "{\"network_id\":\"$TIER_ID\",\"vpc_id\":\"$VPC_ID_FIXTURE\"}"
+    run "shutdown-vpc (cleanup)" shutdown-vpc "{\"vpc_id\":\"$VPC_ID_FIXTURE\"}"
+    expect_absent "VPC router gone" "$LR" lr-list
+
+    echo
+    echo "=========================================================="
+    printf ' REPLAY RESULT: %d passed, %d failed\n' "$PASS" "$FAIL"
+    echo "=========================================================="
+    exit $([ "$FAIL" -eq 0 ] && echo 0 || echo 1)
+fi
+
+echo "=========================================================="
+echo " ISOLATED NETWORK LIFECYCLE"
+echo "=========================================================="
+
+run "ensure-network-device" ensure-network-device '{"network_id":"42"}'
+# CloudStack calls this hook on the VPC path too, with vpc_id and no
+# network_id. Requiring network_id made that call fail for every
+# extension-backed VPC, so the details blob CloudStack keeps was never written.
+run "ensure-network-device on the VPC path (vpc_id, no network_id)" ensure-network-device \
+  '{"vpc_id":"7","zone_id":"1","vpc_cidr":"10.2.0.0/16"}'
+# Its output is what CloudStack stores as the VPC's details blob, so a stray
+# "cs-net-" with no id behind it would be persisted and fed back for ever.
+VPCOUT="$($SCRIPT ensure-network-device /tmp/payload.json 20 2>&1)"
+if printf '%s' "$VPCOUT" | jq -e 'has("logical_switch")' >/dev/null 2>&1; then
+    bad "the VPC path reported a logical switch it does not have: $VPCOUT"
+else
+    ok "no logical switch is claimed on the VPC path"
+fi
+
+run "implement-network (L2 + DHCP + gateway leg)" implement-network \
+  '{"network_id":"42","network_uuid":"net-uuid-42","cidr":"10.1.1.0/24","gateway":"10.1.1.1","zone_id":"1"}'
+expect       "logical switch cs-net-42"            ls-list
+expect_match "DHCP_Options for 10.1.1.0/24" "10\.1\.1\.0/24" --bare --columns=cidr list DHCP_Options
+expect_match "DHCP server_id + dns from ovn_dns_servers" "server_id=\"10\.1\.1\.1\"" list DHCP_Options
+expect_match "DHCP mtu option honoured"      "mtu=\"1442\""   list DHCP_Options
+expect_match "router cs-rtr-42 with guest leg" "cs-lrp-42"    lrp-list cs-rtr-42
+
+run "prepare-nic" prepare-nic \
+  '{"network_id":"42","nic_uuid":"nic-aaaa-0001","mac":"02:00:0a:01:01:64","ip":"10.1.1.100","cidr":"10.1.1.0/24","gateway":"10.1.1.1"}'
+expect_match "LSP named after the NIC uuid"  "nic-aaaa-0001" lsp-list cs-net-42
+expect_match "LSP addresses = mac + ip"      "02:00:0a:01:01:64 10\.1\.1\.100" lsp-get-addresses nic-aaaa-0001
+expect_match "LSP has DHCPv4 options bound"  "[0-9a-f]{8}-" --bare --columns=dhcpv4_options list Logical_Switch_Port nic-aaaa-0001
+
+run "assign-ip (source NAT)" assign-ip \
+  '{"network_id":"42","public_ip":"192.0.2.10","source_nat":"true","cidr":"10.1.1.0/24","gateway":"10.1.1.1","public_vlan":"101","public_gateway":"192.0.2.1","public_cidr":"192.0.2.0/24"}'
+expect_match "external switch cs-ext-101"       "cs-ext-101"    ls-list
+expect_match "localnet port mapped to physnet1" "physnet1"      list Logical_Switch_Port
+expect_match "gateway port holds the SNAT IP"   "192\.0\.2\.10" --bare --columns=networks list Logical_Router_Port cs-ext-lrp-42
+expect_match "snat rule for the guest CIDR"     "snat.*192\.0\.2\.10.*10\.1\.1\.0/24" lr-nat-list cs-rtr-42
+expect_match "default route via public gateway" "0\.0\.0\.0/0.*192\.0\.2\.1" lr-route-list cs-rtr-42
+# The Gateway_Chassis rows are named <lrp>-<chassis>, so name the whole row
+# rather than relying on "chassis-a" matching as a suffix.
+expect_match "gateway chassis scheduled"        "cs-ext-lrp-42-chassis-a" lrp-get-gateway-chassis cs-ext-lrp-42
+
+run "add-static-nat" add-static-nat \
+  '{"network_id":"42","public_ip":"192.0.2.11","private_ip":"10.1.1.100"}'
+expect_match "dnat_and_snat 192.0.2.11 -> 10.1.1.100" "dnat_and_snat.*192\.0\.2\.11.*10\.1\.1\.100" lr-nat-list cs-rtr-42
+
+run "add-port-forward (single port)" add-port-forward \
+  '{"network_id":"42","public_ip":"192.0.2.12","private_ip":"10.1.1.100","public_port":"8080","private_port":"80","protocol":"tcp"}'
+expect_match "LB vip 192.0.2.12:8080 -> 10.1.1.100:80" "192\.0\.2\.12:8080.*10\.1\.1\.100:80" lb-list
+
+run "add-port-forward (range 9000-9002)" add-port-forward \
+  '{"network_id":"42","public_ip":"192.0.2.12","private_ip":"10.1.1.100","public_port":"9000-9002","private_port":"9100-9102","protocol":"tcp"}'
+expect_match "range expanded, first port paired"  "192\.0\.2\.12:9000.*10\.1\.1\.100:9100" lb-list
+expect_match "range expanded, last port paired"   "192\.0\.2\.12:9002.*10\.1\.1\.100:9102" lb-list
+
+run "apply-fw-rules (restrictive egress)" apply-fw-rules \
+  '{"network_id":"42","cidr":"10.1.1.0/24","fw_rules":{"cidr":"10.1.1.0/24","default_egress_allow":false,"rules":[{"type":"Ingress","protocol":"tcp","portStart":22,"portEnd":22,"publicIp":"192.0.2.11","sourceCidrs":["203.0.113.0/24"]},{"type":"Egress","protocol":"tcp","portStart":443,"portEnd":443,"destCidrs":["0.0.0.0/0"]}]}}'
+expect_match "DHCP allowed above everything"   "udp\.src == 68" acl-list cs-net-42
+expect_match "ingress ssh rule resolved to the private IP" "tcp\.dst == 22" acl-list cs-net-42
+expect_match "ingress rule scoped to source cidr"          "203\.0\.113\.0/24" acl-list cs-net-42
+expect_match "egress base policy is drop"      "drop" acl-list cs-net-42
+expect_match "explicit egress allow on 443"    "tcp\.dst == 443" acl-list cs-net-42
+
+run "apply-fw-rules (permissive egress)" apply-fw-rules \
+  '{"network_id":"42","cidr":"10.1.1.0/24","fw_rules":{"cidr":"10.1.1.0/24","default_egress_allow":true,"rules":[]}}'
+expect_match "egress base policy is now allow" "allow" acl-list cs-net-42
+
+
+echo
+echo "=========================================================="
+echo " DNS"
+echo "=========================================================="
+
+run "config-dns-subnet" config-dns-subnet \
+  '{"network_id":"42","cidr":"10.1.1.0/24","dns":"8.8.8.8","domain":"cs.local"}'
+expect_match "DNS record set tagged for the network" "cs-network-id=\"42\"" list DNS
+expect_match "DNS record set attached to the guest switch" "[0-9a-f]{8}-" --bare --columns=dns_records list Logical_Switch cs-net-42
+
+# OVN lowercases the queried name before matching it, so a record stored with
+# any uppercase in it could never be hit. CloudStack hostnames are not always
+# lowercase, so this is the script's job, not OVN's.
+run "add-dns-entry (mixed-case hostname)" add-dns-entry \
+  '{"network_id":"42","hostname":"VM-One","ip":"10.1.1.100","domain":"cs.local","nic_uuid":"nic-aaaa-0001"}'
+expect_match  "hostname stored lowercased"      "vm-one=" list DNS
+expect_absent "no uppercase record stored"      "VM-One"  list DNS
+expect_match  "fully qualified alias published" "vm-one\.cs\.local=" list DNS
+
+run "add-dns-entry (dual stack)" add-dns-entry \
+  '{"network_id":"42","hostname":"vm-two","ip":"10.1.1.101","ip6_address":"fd00::101","domain":"cs.local","nic_uuid":"nic-aaaa-0002"}'
+expect_match "A and AAAA share one record" "vm-two=\"10\.1\.1\.101 fd00::101\"" list DNS
+
+# The NB row is only half of it: northd has to turn it into datapath flows, and
+# a name this extension does not know has to fall through to the guest's own
+# resolver rather than being dropped. That is the priority-0 flow.
+sleep 1
+LFLOWS="$(ovn-sbctl --db="${OVN_SB_DB:-unix:/var/run/ovn/ovnsb_db.sock}" lflow-list 2>/dev/null)"
+printf '\n[%02d] %s\n' "$((STEP+1))" "northd turns the records into datapath flows"
+if printf '%s' "$LFLOWS" | grep -q "dns_lookup"; then
+    ok "SB: ls_in_dns_lookup emitted"
+else
+    bad "SB: ls_in_dns_lookup emitted (no dns_lookup action found)"
+fi
+if printf '%s' "$LFLOWS" | grep -qE "ls_in_dns_response.*priority=0"; then
+    ok "SB: a lookup miss falls through instead of being dropped"
+else
+    bad "SB: a lookup miss falls through instead of being dropped"
+fi
+STEP=$((STEP+1))
+
+# remove-dns-entry arrives with no hostname, so the record has to be found by
+# the address the NIC is giving up -- and that must take the alias with it.
+run "remove-dns-entry (by address, no hostname sent)" remove-dns-entry \
+  '{"network_id":"42","ip":"10.1.1.100"}'
+expect_absent "short name gone"      "vm-one=" list DNS
+expect_absent "qualified alias gone" "vm-one\.cs\.local" list DNS
+expect_match  "the other host is untouched" "vm-two=" list DNS
+
+run "remove-dns-subnet" remove-dns-subnet '{"network_id":"42"}'
+expect_absent "record set destroyed"              "cs-network-id=\"42\"" list DNS
+expect_absent "switch no longer references one"   "[0-9a-f]{8}-" --bare --columns=dns_records list Logical_Switch cs-net-42
+
+# Put one back, so the teardown below also exercises the destroy-network path.
+run "config-dns-subnet again (for teardown)" config-dns-subnet \
+  '{"network_id":"42","cidr":"10.1.1.0/24","dns":"8.8.8.8","domain":"cs.local"}'
+expect_match "record set recreated" "cs-network-id=\"42\"" list DNS
+
+echo
+echo "=========================================================="
+echo " TEARDOWN"
+echo "=========================================================="
+
+run "delete-port-forward (one of two)" delete-port-forward \
+  '{"network_id":"42","public_ip":"192.0.2.12","public_port":"8080","protocol":"tcp"}'
+expect_absent "8080 vip gone"      "192\.0\.2\.12:8080" lb-list
+expect_match  "9000 vip survives"  "192\.0\.2\.12:9000" lb-list
+
+run "delete-static-nat" delete-static-nat '{"network_id":"42","public_ip":"192.0.2.11"}'
+expect_absent "dnat_and_snat gone" "192\.0\.2\.11" lr-nat-list cs-rtr-42
+
+run "release-ip (source NAT)" release-ip \
+  '{"network_id":"42","public_ip":"192.0.2.10","source_nat":"true","cidr":"10.1.1.0/24"}'
+expect_absent "snat gone" "192\.0\.2\.10" lr-nat-list cs-rtr-42
+
+run "release-nic" release-nic '{"nic_uuid":"nic-aaaa-0001"}'
+expect_absent "LSP gone" "nic-aaaa-0001" lsp-list cs-net-42
+
+run "shutdown-network (deliberate no-op)" shutdown-network '{"network_id":"42"}'
+expect_match "logical switch still present after shutdown" "cs-net-42" ls-list
+
+run "destroy-network" destroy-network '{"network_id":"42"}'
+expect_absent "logical switch gone" "cs-net-42" ls-list
+expect_absent "router gone"         "cs-rtr-42" lr-list
+expect_absent "DNS record set went with the network" "cs-network-id=\"42\"" list DNS
+
+echo
+echo "=========================================================="
+echo " VPC"
+echo "=========================================================="
+
+run "implement-vpc" implement-vpc \
+  '{"vpc_id":"7","vpc_cidr":"10.2.0.0/16","public_ip":"192.0.2.20","source_nat":"true","public_vlan":"101","public_gateway":"192.0.2.1","public_cidr":"192.0.2.0/24"}'
+expect_match "VPC router exists" "cs-vpc-rtr-7" lr-list
+expect_match "VPC snat on the public IP" "snat.*192\.0\.2\.20" lr-nat-list cs-vpc-rtr-7
+
+run "implement-network tier A" implement-network \
+  '{"network_id":"100","vpc_id":"7","cidr":"10.2.1.0/24","gateway":"10.2.1.1","zone_id":"1"}'
+run "implement-network tier B" implement-network \
+  '{"network_id":"101","vpc_id":"7","cidr":"10.2.2.0/24","gateway":"10.2.2.1","zone_id":"1"}'
+expect_match "tier A leg on the shared VPC router" "cs-lrp-100" lrp-list cs-vpc-rtr-7
+expect_match "tier B leg on the shared VPC router" "cs-lrp-101" lrp-list cs-vpc-rtr-7
+expect_absent "no per-tier router was created"     "cs-rtr-100" lr-list
+
+run "apply-network-acl (tier A)" apply-network-acl \
+  '{"network_id":"100","vpc_id":"7","cidr":"10.2.1.0/24","acl_rules":[{"number":10,"action":"allow","trafficType":"ingress","protocol":"tcp","portStart":80,"portEnd":80,"sourceCidrs":["0.0.0.0/0"]},{"number":20,"action":"deny","trafficType":"egress","protocol":"all","sourceCidrs":["10.2.2.0/24"]}]}'
+expect_match "rule 10 present"              "tcp\.dst == 80" acl-list cs-net-100
+expect_match "lower rule number wins (higher OVN priority)" "2999[0-9]" acl-list cs-net-100
+
+run "update-vpc-source-nat-ip" update-vpc-source-nat-ip \
+  '{"vpc_id":"7","public_ip":"192.0.2.21","vpc_cidr":"10.2.0.0/16","public_vlan":"101","public_gateway":"192.0.2.1","public_cidr":"192.0.2.0/24"}'
+expect_match  "snat re-pointed" "192\.0\.2\.21" lr-nat-list cs-vpc-rtr-7
+expect_absent "old snat gone"   "192\.0\.2\.20" lr-nat-list cs-vpc-rtr-7
+
+echo
+echo "----- VPC private gateways / static routes (companion patch) -----"
+
+run "create-private-gateway" create-private-gateway \
+  '{"vpc_id":"7","gateway_id":"31","gateway_uuid":"gw-uuid","gateway_ip_address":"172.16.0.5","gateway_netmask":"255.255.255.0","gateway_vlan":"900"}'
+expect_match "private gateway port on the VPC router" "172\.16\.0\.5" --bare --columns=networks list Logical_Router_Port cs-pgw-lrp-31
+
+run "apply-static-routes" apply-static-routes \
+  '{"vpc_id":"7","static_routes":[{"cidr":"10.9.0.0/16","next_hop":"172.16.0.1"},{"cidr":"10.8.0.0/16","next_hop":"172.16.0.1"}]}'
+expect_match "static route 10.9.0.0/16" "10\.9\.0\.0/16.*172\.16\.0\.1" lr-route-list cs-vpc-rtr-7
+expect_match "static route 10.8.0.0/16" "10\.8\.0\.0/16.*172\.16\.0\.1" lr-route-list cs-vpc-rtr-7
+expect_match "default route not clobbered by the rebuild" "0\.0\.0\.0/0" lr-route-list cs-vpc-rtr-7
+$NB --wait=sb sync >/dev/null 2>&1
+northd_clean "northd resolved the static route via the private gateway" "No path for static route 10\.9"
+northd_clean "northd translated everything so far without error" "\|ERR\|"
+
+run "apply-static-routes (rebuild, one removed)" apply-static-routes \
+  '{"vpc_id":"7","static_routes":[{"cidr":"10.9.0.0/16","next_hop":"172.16.0.1"}]}'
+expect_absent "removed route is gone" "10\.8\.0\.0/16" lr-route-list cs-vpc-rtr-7
+expect_match  "kept route survives"   "10\.9\.0\.0/16" lr-route-list cs-vpc-rtr-7
+
+run "apply-private-gw-acl" apply-private-gw-acl \
+  '{"vpc_id":"7","gateway_id":"31","gateway_ip_address":"172.16.0.5","gateway_netmask":"255.255.255.0","acl_rules":[{"number":10,"action":"allow","trafficType":"ingress","protocol":"tcp","portStart":443,"portEnd":443,"sourceCidrs":["10.9.0.0/16"]}]}'
+
+run "delete-private-gateway" delete-private-gateway '{"vpc_id":"7","gateway_id":"31"}'
+expect_absent "private gateway port gone" "172\.16\.0\.5" lrp-list cs-vpc-rtr-7
+
+run "destroy-network tier A" destroy-network '{"network_id":"100","vpc_id":"7"}'
+expect_match "VPC router survives a tier teardown" "cs-vpc-rtr-7" lr-list
+
+run "shutdown-vpc" shutdown-vpc '{"vpc_id":"7"}'
+expect_absent "VPC router gone" "cs-vpc-rtr-7" lr-list
+
+echo
+echo "=========================================================="
+echo " EVPN TAGGING"
+echo "=========================================================="
+
+run "implement-vpc with L3 EVPN" implement-vpc \
+  '{"vpc_id":"8","vpc_cidr":"10.3.0.0/16","public_ip":"192.0.2.30","source_nat":"true","public_vlan":"101","public_gateway":"192.0.2.1","public_cidr":"192.0.2.0/24"}' \
+  '"ovn_evpn_enabled":"true","ovn_evpn_type":"l3","ovn_evpn_vni_base":"100000"'
+expect_match "per-VRF provider switch created" "cs-ext-101-vni100008" ls-list
+expect_match "bgpvpn type tag"                 "neutron_bgpvpn:type.*l3"   list Logical_Switch
+expect_match "bgpvpn vni tag = base + vpc id"  "neutron_bgpvpn:vni.*100008" list Logical_Switch
+
+run "implement-network with L2 EVPN" implement-network \
+  '{"network_id":"200","cidr":"10.4.1.0/24","gateway":"10.4.1.1","zone_id":"1"}' \
+  '"ovn_evpn_enabled":"true","ovn_evpn_type":"l2","ovn_evpn_vni_base":"100000"'
+expect_match "L2 VNI scoped per logical switch (base + network id)" "neutron_bgpvpn:vni.*100200" list Logical_Switch
+
+echo
+echo "=========================================================="
+echo " ERROR HANDLING"
+echo "=========================================================="
+STEP=$((STEP+1)); printf '\n[%02d] %s\n' "$STEP" "missing ovn_nb_db must fail cleanly"
+printf '{"physical-network-extension-details":{},"network-extension-details":{},"payload":{"network_id":"42"}}' > /tmp/bad.json
+out="$($SCRIPT implement-network /tmp/bad.json 10 2>&1)"
+printf '      -> %s\n' "$out"
+if [ "$(printf '%s' "$out" | jq -r '.status')" = "failure" ]; then ok "returns status=failure"; else bad "did not return status=failure"; fi
+
+STEP=$((STEP+1)); printf '\n[%02d] %s\n' "$STEP" "unknown command must not wedge the operation"
+printf '{"physical-network-extension-details":{%s},"network-extension-details":{},"payload":{"network_id":"42"}}' "$PHYS" > /tmp/unk.json
+out="$($SCRIPT some-future-verb /tmp/unk.json 10 2>&1)"
+printf '      -> %s\n' "$out"
+if [ "$(printf '%s' "$out" | jq -r '.status')" = "success" ]; then ok "returns status=success"; else bad "did not return success"; fi
+
+echo
+echo "=========================================================="
+printf ' RESULT: %d passed, %d failed\n' "$PASS" "$FAIL"
+echo "=========================================================="
+exit $([ "$FAIL" -eq 0 ] && echo 0 || echo 1)
